@@ -535,7 +535,7 @@ export function findPriorityConflictsByProductKey(
     const liveSheetRow = sheetByOrderId.get(pkgIdLower);
     if (liveSheetRow && Array.isArray(liveSheetRow.cells)) {
       const checkSlice = liveSheetRow.cells.slice(7, 13);
-      if (checkSlice.some((c: any) => c?.strikethrough || isCellCyan(c))) {
+      if (checkSlice.some((c: any) => isCellCyan(c))) {
         continue;
       }
     }
