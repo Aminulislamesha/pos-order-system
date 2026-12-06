@@ -97,7 +97,7 @@ export default function PartialPackagingPage() {
           const missingCount = json.data.filter((p: any) => p.notFoundInSheet).length;
           const editedCount = Array.isArray(json.newlyEditedOrders) ? json.newlyEditedOrders.length : 0;
           if (editedCount > 0) {
-            showToast(`📝 ${editedCount}টি অর্ডার গুগল শিটে এডিট হয়েছে! হাইলাইট চেক করে POS পেপার আপডেট করুন।`);
+            showToast(`📝 ${editedCount} order(s) edited in Google Sheet! Check highlights and update POS paper.`);
           } else if (missingCount > 0) {
             showToast(`⚠️ Synced: ${missingCount} order(s) not found in Google Sheet (see table)`);
           } else {
@@ -1133,7 +1133,7 @@ export default function PartialPackagingPage() {
                                     <button
                                       onClick={() => handleAcknowledgeSheetUpdate(pkg.orderId)}
                                       className="bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-black px-2 py-0.5 rounded shadow transition"
-                                      title="পস পেপার আপডেট করা হয়ে গেলে এখানে ক্লিক করে হাইলাইট সরিয়ে ফেলুন"
+                                      title="Click here after updating your physical POS paper to clear this highlight"
                                     >
                                       ✓ POS Updated
                                     </button>
@@ -1277,7 +1277,7 @@ export default function PartialPackagingPage() {
                 {isTodayThursday && (
                   <div className="mt-2 inline-flex items-center gap-1.5 bg-amber-100 text-amber-900 border border-amber-300 px-3 py-1 rounded-md text-xs font-bold">
                     <span>🗓️</span>
-                    <span>বৃহস্পতিবার বিশেষ নিয়ম সক্রিয়: আগামীকাল শুক্রবার ফ্যাক্টরি বন্ধ থাকায় শুক্রবারের VU ও D অর্ডারগুলোও যুক্ত করা হয়েছে।</span>
+                    <span>Thursday Rule Active: Friday factory is closed, so Friday VU &amp; D orders are also included for Thursday dispatch.</span>
                   </div>
                 )}
               </div>
@@ -1726,7 +1726,7 @@ export default function PartialPackagingPage() {
                 <div className="text-xs space-y-0.5 flex-1 min-w-0">
                   <div className="font-black text-red-700 flex items-center gap-1.5">
                     <span>📝</span>
-                    <span>গুগল শিটে অর্ডার এডিট করা হয়েছে — আপনার হাতের পস পেপার আপডেট করুন!</span>
+                    <span>Order Edited in Google Sheet — Please Update Your POS Paper!</span>
                   </div>
                   {editingOrder.sheetChangeSummary && (
                     <div className="font-bold text-amber-950 break-words">
@@ -1756,10 +1756,10 @@ export default function PartialPackagingPage() {
                   <div className="mb-4 p-3.5 rounded-xl bg-amber-50 border-2 border-amber-500 text-amber-950 shadow-sm space-y-1">
                     <div className="font-black text-sm text-red-700 flex items-center gap-2">
                       <span>🚨</span>
-                      <span>প্রায়োরিটি সতর্কতা: {conflictCount}টি আইটেম বেশি প্রায়োরিটির অর্ডার / পার্শিয়াল ব্যাগে প্রয়োজন!</span>
+                      <span>Priority Alert: {conflictCount} item(s) needed by higher-priority orders / partial bags!</span>
                     </div>
                     <p className="text-xs text-amber-900 font-medium">
-                      নিচে হলুদ/কমলা রঙে হাইলাইট করা আইটেমগুলোর ঠিক নিচে কোন পার্শিয়াল ব্যাগ বা অর্ডার আগে যাবে তা দেখানো হয়েছে।
+                      See the highlighted items below for the specific Bag # or Order ID that must go first.
                     </p>
                   </div>
                 );
@@ -1883,7 +1883,7 @@ export default function PartialPackagingPage() {
                         {hasConflict && (
                           <div className="pt-2 border-t border-amber-300/80 space-y-1.5 w-full">
                             <div className="text-[11px] font-black text-red-800 uppercase tracking-wide flex items-center gap-1">
-                              <span>🚨 আগে প্রাধান্য পাবে ({conflicts.length}):</span>
+                              <span>🚨 Higher Priority First ({conflicts.length}):</span>
                             </div>
                             <div className="space-y-1 max-h-40 overflow-y-auto pr-1">
                               {conflicts.map((c, cIdx) => (
