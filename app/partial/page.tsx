@@ -1,6 +1,18 @@
 "use client";
 
 import React, { useEffect, useState, useRef, useMemo } from "react";
+import {
+  ProductDictionariesPayload,
+  resolveCanonicalProductKey,
+} from "@/lib/productNameUtils";
+import {
+  getDhakaTodayISO,
+  getISODate,
+  isThursdayISO,
+  getPendingPriorityOrders,
+  findPriorityConflictsByProductKey,
+  PriorityConflictMatch,
+} from "@/lib/partialPriority";
 
 interface ProductItem {
   name: string;
@@ -36,9 +48,11 @@ export default function PartialPackagingPage() {
   // Data state
   const [partialPackages, setPartialPackages] = useState<PartialPackageRecord[]>([]);
   const [sheetOrders, setSheetOrders] = useState<any[]>([]);
+  const [dictionaries, setDictionaries] = useState<ProductDictionariesPayload | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>("");
+  const [pendingSearchQuery, setPendingSearchQuery] = useState<string>("");
 
   // Scanner & Modal state
   const [scannerOpen, setScannerOpen] = useState<boolean>(false);
@@ -49,8 +63,8 @@ export default function PartialPackagingPage() {
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  // Shortage View & Filter state
-  const [showShortagesView, setShowShortagesView] = useState<boolean>(false);
+  // Navigation & Shortage Filter state
+  const [activeTab, setActiveTab] = useState<'table' | 'pending' | 'shortages'>('table');
   const [excludedDates, setExcludedDates] = useState<string[]>([]);
   const [activeTagFilters, setActiveTagFilters] = useState<string[]>([]);
   const [isTagDropdownOpen, setIsTagDropdownOpen] = useState<boolean>(false);
@@ -74,7 +88,7 @@ export default function PartialPackagingPage() {
       if (json.success && Array.isArray(json.data)) {
         setPartialPackages(json.data);
         if (syncWithSheet) {
-          await fetchSheetOrders();
+          await Promise.all([fetchSheetOrders(), fetchDictionaries()]);
           const missingCount = json.data.filter((p: any) => p.notFoundInSheet).length;
           if (missingCount > 0) {
             showToast(`⚠️ Synced: ${missingCount} order(s) not found in Google Sheet (see table)`);
@@ -106,9 +120,23 @@ export default function PartialPackagingPage() {
     }
   };
 
+  // 3. Fetch product dictionaries & aliases for accurate variant matching
+  const fetchDictionaries = async () => {
+    try {
+      const res = await fetch('/api/partial/dictionaries', { cache: 'no-store' });
+      const json = await res.json();
+      if (json.success && json.data) {
+        setDictionaries(json.data);
+      }
+    } catch (err) {
+      console.error("Error loading product dictionaries:", err);
+    }
+  };
+
   useEffect(() => {
     fetchPartialPackages();
     fetchSheetOrders();
+    fetchDictionaries();
   }, []);
 
   // Initialize html5-qrcode scanner when modal opens
@@ -501,30 +529,6 @@ export default function PartialPackagingPage() {
   // SHORTAGE CALCULATION & FILTERING ENGINE
   // -------------------------------------------------------------
 
-  // Helper for ISO Date
-  const getISODate = (serialOrDate: any): string => {
-    if (!serialOrDate) return "";
-    const numeric = Number(serialOrDate);
-    if (isNaN(numeric)) {
-      const str = String(serialOrDate);
-      const parts = str.match(/(\d+)\/(\d+)\/(\d+)/);
-      if (parts) {
-        const day = parts[1].padStart(2, '0');
-        const month = parts[2].padStart(2, '0');
-        const year = parts[3].length === 2 ? '20' + parts[3] : parts[3];
-        return `${year}-${month}-${day}`;
-      }
-      const cleanStr = str.replace(/at\s+/i, '');
-      const dateObj = new Date(cleanStr);
-      if (isNaN(dateObj.getTime())) return "";
-      return `${dateObj.getFullYear()}-${String(dateObj.getMonth() + 1).padStart(2, '0')}-${String(dateObj.getDate()).padStart(2, '0')}`;
-    } else {
-      const epoch = new Date(Date.UTC(1899, 11, 30));
-      const d = new Date(epoch.getTime() + Math.floor(numeric) * 86400000);
-      return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
-    }
-  };
-
   // Helper for checking if VU/D tag is due today or earlier
   const isTagDueTodayOrEarlier = (colC: string, orderDateStr: string, todayDateStr: string): boolean => {
     const tagMatches = [...colC.matchAll(/\b(?:VU|D|dispatch)[-\s]*(\d+)\b/gi)];
@@ -747,6 +751,50 @@ export default function PartialPackagingPage() {
     return sortPartialPackages(list);
   }, [partialPackages, searchQuery]);
 
+  // Pending & Priority Orders computed from live Google Sheet rows + DB partial list
+  const todayISO = getDhakaTodayISO();
+  const isTodayThursday = isThursdayISO(todayISO);
+
+  const pendingPriorityOrders = useMemo(() => {
+    return getPendingPriorityOrders(sheetOrders, partialPackages, todayISO);
+  }, [sheetOrders, partialPackages, todayISO]);
+
+  const displayedPendingOrders = useMemo(() => {
+    if (!pendingSearchQuery.trim()) return pendingPriorityOrders;
+    const q = pendingSearchQuery.toLowerCase();
+    return pendingPriorityOrders.filter(item => {
+      const o = item.sheetOrder;
+      const customer = String(o.cells?.[3]?.value || "").toLowerCase();
+      const phone = String(o.cells?.[4]?.value || "").toLowerCase();
+      const note = String(o.colC || "").toLowerCase();
+      return (
+        item.orderId.toLowerCase().includes(q) ||
+        customer.includes(q) ||
+        phone.includes(q) ||
+        note.includes(q) ||
+        item.reasons.some(r => r.toLowerCase().includes(q)) ||
+        item.products.some(p => p.name.toLowerCase().includes(q))
+      );
+    });
+  }, [pendingPriorityOrders, pendingSearchQuery]);
+
+  // Real-time Priority Conflict Check for the scanned / open modal order
+  const modalPriorityConflicts: Record<string, PriorityConflictMatch[]> = useMemo(() => {
+    if (!modalOpen || !editingOrder) return {};
+    return findPriorityConflictsByProductKey(
+      {
+        orderId: editingOrder.orderId,
+        colA: editingOrder.colA,
+        colC: editingOrder.colC,
+      },
+      modalProducts.map(p => p.name),
+      partialPackages,
+      sheetOrders,
+      dictionaries,
+      todayISO
+    );
+  }, [modalOpen, editingOrder, modalProducts, partialPackages, sheetOrders, dictionaries, todayISO]);
+
   return (
     <div className="min-h-screen bg-gray-50 text-gray-900 font-sans pb-16">
       {/* Toast Notification */}
@@ -767,10 +815,10 @@ export default function PartialPackagingPage() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               onClick={() => setScannerOpen(true)}
-              className="bg-purple-600 hover:bg-purple-700 text-white font-bold px-4 py-2 rounded-lg shadow transition flex items-center gap-1.5 text-sm"
+              className="bg-purple-600 hover:bg-purple-700 text-white font-bold px-3.5 py-2 rounded-lg shadow transition flex items-center gap-1.5 text-sm"
             >
               📷 Scan Package
             </button>
@@ -778,22 +826,53 @@ export default function PartialPackagingPage() {
             <button
               onClick={() => fetchPartialPackages(true)}
               disabled={isSyncing}
-              className="bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-bold px-4 py-2 rounded-lg shadow transition flex items-center gap-1.5 text-sm"
+              className="bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-bold px-3.5 py-2 rounded-lg shadow transition flex items-center gap-1.5 text-sm"
               title="Refresh and sync row indices, notes, and colors with Google Sheet"
             >
               {isSyncing ? "🔄 Syncing..." : "🔄 Sync with Sheet"}
             </button>
 
             <button
-              onClick={() => setShowShortagesView(!showShortagesView)}
-              className="bg-amber-600 hover:bg-amber-700 text-white font-bold px-4 py-2 rounded-lg shadow transition flex items-center gap-1.5 text-sm"
+              onClick={() => setActiveTab('table')}
+              className={`font-bold px-3.5 py-2 rounded-lg shadow transition flex items-center gap-1.5 text-sm border ${
+                activeTab === 'table'
+                  ? 'bg-gray-900 text-white border-gray-900'
+                  : 'bg-white hover:bg-gray-100 text-gray-800 border-gray-300'
+              }`}
             >
-              {showShortagesView ? "📋 Back to Table" : "🖨️ Shortages & Print"}
+              📋 Partial Table
+            </button>
+
+            <button
+              onClick={() => setActiveTab('pending')}
+              className={`font-bold px-3.5 py-2 rounded-lg shadow transition flex items-center gap-1.5 text-sm border ${
+                activeTab === 'pending'
+                  ? 'bg-rose-600 text-white border-rose-600'
+                  : 'bg-rose-50 hover:bg-rose-100 text-rose-800 border-rose-300'
+              }`}
+            >
+              <span>⏳ Pending & Priority</span>
+              <span className={`px-1.5 py-0.5 rounded-full text-xs font-black ${
+                activeTab === 'pending' ? 'bg-white text-rose-700' : 'bg-rose-600 text-white'
+              }`}>
+                {pendingPriorityOrders.length}
+              </span>
+            </button>
+
+            <button
+              onClick={() => setActiveTab('shortages')}
+              className={`font-bold px-3.5 py-2 rounded-lg shadow transition flex items-center gap-1.5 text-sm border ${
+                activeTab === 'shortages'
+                  ? 'bg-amber-600 text-white border-amber-600'
+                  : 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300'
+              }`}
+            >
+              🖨️ Shortages & Print
             </button>
 
             <button
               onClick={handleRemoveAllFulfilled}
-              className="bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 font-bold px-3.5 py-2 rounded-lg shadow-sm transition text-sm"
+              className="bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 font-bold px-3 py-2 rounded-lg shadow-sm transition text-sm"
               title="Remove all completed orders from the visual history"
             >
               🗑️ Clear Fulfilled
@@ -801,7 +880,7 @@ export default function PartialPackagingPage() {
 
             <button
               onClick={() => window.location.href = '/'}
-              className="bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold px-3.5 py-2 rounded-lg shadow-sm transition text-sm"
+              className="bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold px-3 py-2 rounded-lg shadow-sm transition text-sm"
             >
               🏠 Home
             </button>
@@ -812,7 +891,7 @@ export default function PartialPackagingPage() {
       {/* ========================================================= */}
       {/* VIEW A: MAIN PARTIAL ORDERS TABLE                         */}
       {/* ========================================================= */}
-      {!showShortagesView && (
+      {activeTab === 'table' && (
         <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mt-6">
           {/* Top Info & Quick Search */}
           <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-4 mb-6 flex flex-col md:flex-row justify-between items-center gap-4">
@@ -1062,9 +1141,196 @@ export default function PartialPackagingPage() {
       )}
 
       {/* ========================================================= */}
+      {/* VIEW C: PENDING & PRIORITY ORDERS TABLE                   */}
+      {/* ========================================================= */}
+      {activeTab === 'pending' && (
+        <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mt-6">
+          <div className="bg-white rounded-xl shadow-md border border-gray-200 p-5 mb-6">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div>
+                <h2 className="text-xl font-black text-gray-900 flex items-center gap-2">
+                  <span>⏳</span> Pending & Priority Orders (Google Sheet)
+                </h2>
+                <p className="text-xs text-gray-600 mt-1">
+                  Sorted by Priority: <strong>VU (Past) &gt; D (Past) &gt; VU (Today) &gt; D (Today){isTodayThursday ? ' > Fri VU > Fri D' : ''} &gt; Oldest Date (3+ Days)</strong> — Today: <span className="font-mono font-bold text-gray-800">{todayISO}</span>
+                </p>
+                {isTodayThursday && (
+                  <div className="mt-2 inline-flex items-center gap-1.5 bg-amber-100 text-amber-900 border border-amber-300 px-3 py-1 rounded-md text-xs font-bold">
+                    <span>🗓️</span>
+                    <span>বৃহস্পতিবার বিশেষ নিয়ম সক্রিয়: আগামীকাল শুক্রবার ফ্যাক্টরি বন্ধ থাকায় শুক্রবারের VU ও D অর্ডারগুলোও যুক্ত করা হয়েছে।</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="w-full md:w-72">
+                <input
+                  type="text"
+                  placeholder="🔍 Search pending orders..."
+                  value={pendingSearchQuery}
+                  onChange={e => setPendingSearchQuery(e.target.value)}
+                  className="border border-gray-300 rounded-lg px-3 py-2 text-sm font-semibold outline-none focus:ring-2 focus:ring-rose-500 w-full"
+                />
+              </div>
+            </div>
+
+            {/* Priority summary pills */}
+            <div className="flex flex-wrap items-center gap-2 mt-4 pt-3 border-t border-gray-100 text-xs font-bold">
+              <span className="bg-gray-100 text-gray-800 px-2.5 py-1 rounded-md border border-gray-300">
+                Total: {displayedPendingOrders.length}
+              </span>
+              <span className="bg-red-50 text-red-700 px-2.5 py-1 rounded-md border border-red-200">
+                Past VU/D: {displayedPendingOrders.filter(r => r.rank.tier === 1 || r.rank.tier === 2).length}
+              </span>
+              <span className="bg-orange-50 text-orange-700 px-2.5 py-1 rounded-md border border-orange-200">
+                Today VU/D: {displayedPendingOrders.filter(r => r.rank.tier === 3 || r.rank.tier === 4).length}
+              </span>
+              {isTodayThursday && (
+                <span className="bg-amber-50 text-amber-800 px-2.5 py-1 rounded-md border border-amber-200">
+                  Fri VU/D (Thu Dispatch): {displayedPendingOrders.filter(r => r.rank.tier === 5 || r.rank.tier === 6).length}
+                </span>
+              )}
+              <span className="bg-purple-50 text-purple-700 px-2.5 py-1 rounded-md border border-purple-200">
+                3+ Days Pending: {displayedPendingOrders.filter(r => r.ageDays !== null && r.ageDays >= 3).length}
+              </span>
+            </div>
+          </div>
+
+          <div className="bg-white rounded-xl shadow-md border border-gray-200 overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-sm">
+                <thead className="bg-gray-800 text-white uppercase text-xs tracking-wider">
+                  <tr>
+                    <th className="p-3 border-r border-gray-700 text-center w-14">#</th>
+                    <th className="p-3 border-r border-gray-700 whitespace-nowrap">Priority / Reason</th>
+                    <th className="p-3 border-r border-gray-700 whitespace-nowrap">Date (A)</th>
+                    <th className="p-3 border-r border-gray-700 whitespace-nowrap">Order ID (B)</th>
+                    <th className="p-3 border-r border-gray-700">Status / Note (C)</th>
+                    <th className="p-3 border-r border-gray-700 min-w-[220px]">Products</th>
+                    <th className="p-3 border-r border-gray-700">Customer (D)</th>
+                    <th className="p-3 border-r border-gray-700">Phone (E)</th>
+                    <th className="p-3 min-w-[140px]">Address (F)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-200">
+                  {sheetOrders.length === 0 ? (
+                    <tr>
+                      <td colSpan={9} className="p-12 text-center text-gray-500 font-semibold animate-pulse">
+                        Loading Google Sheet orders...
+                      </td>
+                    </tr>
+                  ) : displayedPendingOrders.length === 0 ? (
+                    <tr>
+                      <td colSpan={9} className="p-12 text-center text-gray-400 italic">
+                        {pendingSearchQuery ? "No matching pending orders found." : "All priority & 3+ day orders are already partial or fulfilled!"}
+                      </td>
+                    </tr>
+                  ) : (
+                    displayedPendingOrders.map((item, idx) => {
+                      const o = item.sheetOrder;
+                      const noteStr = String(o.colC || "");
+                      const hasNoteWarning = noteStr && NOTE_WARNING_REGEX.test(noteStr);
+                      const customerName = o.cells?.[3]?.value || "";
+                      const phone = o.cells?.[4]?.value || "";
+                      const address = o.cells?.[5]?.value || "";
+
+                      let tierBadgeStyle = "bg-purple-100 text-purple-900 border-purple-300";
+                      if (item.rank.tier === 1) tierBadgeStyle = "bg-red-600 text-white border-red-700";
+                      else if (item.rank.tier === 2) tierBadgeStyle = "bg-rose-500 text-white border-rose-600";
+                      else if (item.rank.tier === 3) tierBadgeStyle = "bg-orange-500 text-white border-orange-600";
+                      else if (item.rank.tier === 4) tierBadgeStyle = "bg-amber-500 text-white border-amber-600";
+                      else if (item.rank.tier === 5 || item.rank.tier === 6) tierBadgeStyle = "bg-yellow-300 text-yellow-950 border-yellow-500";
+
+                      return (
+                        <tr key={`${item.orderId}-${idx}`} className="hover:bg-rose-50/40 transition-colors">
+                          <td className="p-3 border-r border-gray-200 text-center font-bold text-gray-500">
+                            {idx + 1}
+                          </td>
+
+                          <td className="p-3 border-r border-gray-200 whitespace-nowrap">
+                            <div className="flex flex-col gap-1">
+                              {item.reasons.map((reason, rIdx) => (
+                                <span
+                                  key={rIdx}
+                                  className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-black border w-fit ${
+                                    rIdx === 0 ? tierBadgeStyle : 'bg-gray-100 text-gray-700 border-gray-300'
+                                  }`}
+                                >
+                                  {reason}
+                                </span>
+                              ))}
+                            </div>
+                          </td>
+
+                          <td className="p-3 border-r border-gray-200 whitespace-nowrap text-xs">
+                            <div className="font-bold text-gray-900">{item.orderDateISO || "—"}</div>
+                            {o.colA && o.colA !== item.orderDateISO && (
+                              <div className="text-[10px] text-gray-500">{o.colA}</div>
+                            )}
+                          </td>
+
+                          <td className="p-3 border-r border-gray-200 whitespace-nowrap font-black text-base text-blue-800">
+                            {item.orderId}
+                          </td>
+
+                          <td className="p-3 border-r border-gray-200">
+                            {noteStr ? (
+                              hasNoteWarning ? (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-black bg-red-600 text-white shadow animate-pulse">
+                                  ⚠️ {noteStr}
+                                </span>
+                              ) : (
+                                <span className="font-semibold text-xs text-slate-800 bg-slate-100 border border-slate-300 px-2.5 py-1 rounded">
+                                  {noteStr}
+                                </span>
+                              )
+                            ) : (
+                              <span className="text-gray-400 italic text-xs">—</span>
+                            )}
+                          </td>
+
+                          <td className="p-3 border-r border-gray-200">
+                            {item.products.length === 0 ? (
+                              <span className="text-gray-400 italic text-xs">—</span>
+                            ) : (
+                              <div className="space-y-0.5">
+                                {item.products.map((rp, pIdx) => (
+                                  <div key={pIdx} className="text-xs flex items-center justify-between gap-2 border-b border-gray-100 last:border-b-0 py-0.5">
+                                    <span className="font-bold text-gray-900 truncate">{rp.name}</span>
+                                    <span className="font-mono text-[11px] font-bold text-blue-700 whitespace-nowrap">
+                                      x{rp.orderedQty}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="p-3 border-r border-gray-200 font-semibold text-gray-900 text-sm">
+                            {customerName || "—"}
+                          </td>
+
+                          <td className="p-3 border-r border-gray-200 font-mono text-xs text-gray-700 whitespace-nowrap">
+                            {phone || "—"}
+                          </td>
+
+                          <td className="p-3 text-xs text-gray-600 max-w-[180px] truncate" title={address}>
+                            {address || "—"}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </main>
+      )}
+
+      {/* ========================================================= */}
       {/* VIEW B: SHORTAGES & PRINTING SECTION                      */}
       {/* ========================================================= */}
-      {showShortagesView && (
+      {activeTab === 'shortages' && (
         <main className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 mt-6">
           <div className="bg-white rounded-xl shadow-lg border border-gray-200 p-6">
             {/* Top Toolbar */}
@@ -1294,7 +1560,7 @@ export default function PartialPackagingPage() {
             {/* Header */}
             <div className="bg-gray-900 text-white p-5 flex justify-between items-start">
               <div>
-                <div className="flex items-center gap-3">
+                <div className="flex items-center gap-3 flex-wrap">
                   <h3 className="font-black text-2xl text-blue-400">{editingOrder.orderId}</h3>
                   <span className="bg-amber-500 text-white font-black text-xs px-3 py-1 rounded-full shadow flex items-center gap-1.5 border border-amber-400">
                     🛍️ Bag #{editingOrder.assignedBagNumber || editingOrder.serialNumber || 1}
@@ -1302,6 +1568,11 @@ export default function PartialPackagingPage() {
                   {editingOrder.isFulfilled && (
                     <span className="bg-cyan-500 text-gray-900 font-black text-xs px-2.5 py-1 rounded-full">
                       ✓ Fulfilled
+                    </span>
+                  )}
+                  {editingOrder.colA && (
+                    <span className="bg-gray-800 text-gray-200 border border-gray-600 font-mono text-xs px-2 py-0.5 rounded">
+                      📅 {getISODate(editingOrder.colA) || editingOrder.colA}
                     </span>
                   )}
                 </div>
@@ -1331,6 +1602,26 @@ export default function PartialPackagingPage() {
 
             {/* Products Selection List */}
             <div className="p-6 overflow-y-auto flex-1">
+              {/* Top Vertical Priority Alert Banner (when any item has higher-priority conflicts) */}
+              {(() => {
+                const conflictCount = modalProducts.filter(p => {
+                  const k = resolveCanonicalProductKey(p.name, dictionaries);
+                  return k && (modalPriorityConflicts[k]?.length || 0) > 0;
+                }).length;
+                if (conflictCount === 0) return null;
+                return (
+                  <div className="mb-4 p-3.5 rounded-xl bg-amber-50 border-2 border-amber-500 text-amber-950 shadow-sm space-y-1">
+                    <div className="font-black text-sm text-red-700 flex items-center gap-2">
+                      <span>🚨</span>
+                      <span>প্রায়োরিটি সতর্কতা: {conflictCount}টি আইটেম বেশি প্রায়োরিটির অর্ডার / পার্শিয়াল ব্যাগে প্রয়োজন!</span>
+                    </div>
+                    <p className="text-xs text-amber-900 font-medium">
+                      নিচে হলুদ/কমলা রঙে হাইলাইট করা আইটেমগুলোর ঠিক নিচে কোন পার্শিয়াল ব্যাগ বা অর্ডার আগে যাবে তা দেখানো হয়েছে।
+                    </p>
+                  </div>
+                );
+              })()}
+
               <div className="flex justify-between items-center mb-3">
                 <h4 className="text-sm font-black uppercase text-gray-700 tracking-wider">
                   Select Packed Products
@@ -1365,71 +1656,130 @@ export default function PartialPackagingPage() {
                   {modalProducts.map((p, index) => {
                     const isFullyPacked = p.packedQty >= p.orderedQty;
                     const isPartiallyPacked = p.packedQty > 0 && p.packedQty < p.orderedQty;
+                    const canonicalKey = resolveCanonicalProductKey(p.name, dictionaries);
+                    const conflicts = canonicalKey ? (modalPriorityConflicts[canonicalKey] || []) : [];
+                    const hasConflict = conflicts.length > 0;
 
                     return (
                       <div
                         key={index}
-                        className={`p-3.5 rounded-xl border transition-colors flex items-center justify-between gap-4 ${
-                          isFullyPacked
+                        className={`p-3.5 rounded-xl border transition-colors flex flex-col gap-2.5 ${
+                          hasConflict
+                            ? 'bg-amber-50 border-2 border-amber-500 ring-2 ring-amber-200 shadow-sm'
+                            : isFullyPacked
                             ? 'bg-green-50 border-green-300'
                             : isPartiallyPacked
                             ? 'bg-yellow-50 border-yellow-300'
                             : 'bg-gray-50 border-gray-200'
                         }`}
                       >
-                        {/* Checkbox & Product Name */}
-                        <div className="flex items-center gap-3 flex-1 min-w-0">
-                          <input
-                            type="checkbox"
-                            checked={p.packedQty > 0}
-                            onChange={e => {
-                              const checked = e.target.checked;
-                              setModalProducts(prev => {
-                                const next = [...prev];
-                                next[index] = {
-                                  ...next[index],
-                                  packedQty: checked ? next[index].orderedQty : 0
-                                };
-                                return next;
-                              });
-                            }}
-                            className="w-5 h-5 text-green-600 rounded border-gray-300 cursor-pointer focus:ring-green-500"
-                          />
+                        <div className="flex items-center justify-between gap-3 w-full">
+                          {/* Checkbox & Product Name */}
+                          <div className="flex items-center gap-3 flex-1 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={p.packedQty > 0}
+                              onChange={e => {
+                                const checked = e.target.checked;
+                                setModalProducts(prev => {
+                                  const next = [...prev];
+                                  next[index] = {
+                                    ...next[index],
+                                    packedQty: checked ? next[index].orderedQty : 0
+                                  };
+                                  return next;
+                                });
+                              }}
+                              className="w-5 h-5 text-green-600 rounded border-gray-300 cursor-pointer focus:ring-green-500 shrink-0"
+                            />
 
-                          <div className="min-w-0">
-                            <p className="font-bold text-sm text-gray-900 truncate">{p.name}</p>
-                            <p className="text-xs text-gray-500 font-semibold">Ordered: {p.orderedQty} units</p>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <p className="font-bold text-sm text-gray-900 break-words">{p.name}</p>
+                                {hasConflict && (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black bg-red-600 text-white shadow-sm">
+                                    ⚠️ Higher Priority Exists
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-xs text-gray-500 font-semibold">Ordered: {p.orderedQty} units</p>
+                            </div>
+                          </div>
+
+                          {/* Quantity Control: If ordered > 1, show numeric input field */}
+                          <div className="flex items-center gap-2 shrink-0">
+                            {p.orderedQty > 1 ? (
+                              <div className="flex items-center gap-1.5 bg-white border border-gray-300 rounded-lg p-1 shadow-sm">
+                                <span className="text-xs text-gray-500 font-bold px-1">Packed:</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={p.orderedQty}
+                                  value={p.packedQty}
+                                  onChange={e => {
+                                    const val = Math.max(0, Math.min(p.orderedQty, parseInt(e.target.value, 10) || 0));
+                                    setModalProducts(prev => {
+                                      const next = [...prev];
+                                      next[index] = { ...next[index], packedQty: val };
+                                      return next;
+                                    });
+                                  }}
+                                  className="w-14 text-center font-bold text-sm outline-none border-b border-gray-300 focus:border-green-600"
+                                />
+                                <span className="text-xs text-gray-400 font-bold">/ {p.orderedQty}</span>
+                              </div>
+                            ) : (
+                              <span className="text-xs font-bold text-gray-500 px-2">
+                                {p.packedQty === 1 ? '✓ 1 Packed' : '0 Packed'}
+                              </span>
+                            )}
                           </div>
                         </div>
 
-                        {/* Quantity Control: If ordered > 1, show numeric input field */}
-                        <div className="flex items-center gap-2 shrink-0">
-                          {p.orderedQty > 1 ? (
-                            <div className="flex items-center gap-1.5 bg-white border border-gray-300 rounded-lg p-1 shadow-sm">
-                              <span className="text-xs text-gray-500 font-bold px-1">Packed:</span>
-                              <input
-                                type="number"
-                                min={0}
-                                max={p.orderedQty}
-                                value={p.packedQty}
-                                onChange={e => {
-                                  const val = Math.max(0, Math.min(p.orderedQty, parseInt(e.target.value, 10) || 0));
-                                  setModalProducts(prev => {
-                                    const next = [...prev];
-                                    next[index] = { ...next[index], packedQty: val };
-                                    return next;
-                                  });
-                                }}
-                                className="w-14 text-center font-bold text-sm outline-none border-b border-gray-300 focus:border-green-600"
-                              />
-                              <span className="text-xs text-gray-400 font-bold">/ {p.orderedQty}</span>
+                        {/* Vertical Priority Breakdown BELOW the item (No horizontal scrolling) */}
+                        {hasConflict && (
+                          <div className="pt-2 border-t border-amber-300/80 space-y-1.5 w-full">
+                            <div className="text-[11px] font-black text-red-800 uppercase tracking-wide flex items-center gap-1">
+                              <span>🚨 আগে প্রাধান্য পাবে ({conflicts.length}):</span>
                             </div>
-                          ) : (
-                            <span className="text-xs font-bold text-gray-500 px-2">
-                              {p.packedQty === 1 ? '✓ 1 Packed' : '0 Packed'}
-                            </span>
-                          )}
-                        </div>
+                            <div className="space-y-1 max-h-40 overflow-y-auto pr-1">
+                              {conflicts.map((c, cIdx) => (
+                                <div
+                                  key={cIdx}
+                                  className={`text-xs px-2.5 py-1.5 rounded-lg border flex flex-wrap items-center gap-x-2 gap-y-1 ${
+                                    c.source === 'partial'
+                                      ? 'bg-orange-100/90 border-orange-300 text-orange-950'
+                                      : 'bg-red-50 border-red-200 text-red-950'
+                                  }`}
+                                >
+                                  {c.source === 'partial' ? (
+                                    <span className="font-black bg-amber-600 text-white px-2 py-0.5 rounded-full text-[11px]">
+                                      🎒 Bag #{c.serialNumber ?? '?'}
+                                    </span>
+                                  ) : (
+                                    <span className="font-black bg-red-600 text-white px-2 py-0.5 rounded-full text-[11px]">
+                                      📄 Unfulfilled Order
+                                    </span>
+                                  )}
+                                  <span className="font-black text-blue-900">{c.orderId}</span>
+                                  <span className="text-[11px] font-bold text-gray-700">
+                                    (Need: {c.neededQty})
+                                  </span>
+                                  {c.orderDateISO && (
+                                    <span className="text-[11px] bg-white/80 border border-gray-300 px-1.5 py-0.5 rounded font-mono text-gray-800">
+                                      📅 {c.orderDateISO}
+                                    </span>
+                                  )}
+                                  {c.rank?.label && (
+                                    <span className="text-[11px] font-bold text-purple-900 bg-purple-100 border border-purple-200 px-1.5 py-0.5 rounded">
+                                      {c.note ? `${c.note} • ${c.rank.label}` : c.rank.label}
+                                    </span>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
                       </div>
                     );
                   })}
