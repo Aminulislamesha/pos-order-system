@@ -12,6 +12,7 @@ import {
   isThursdayISO,
   getPendingPriorityOrders,
   findPriorityConflictsByProductKey,
+  detectSheetOrderDiff,
   PriorityConflictMatch,
 } from "@/lib/partialPriority";
 
@@ -38,6 +39,8 @@ interface PartialPackageRecord {
   fulfilledAt: string | null;
   sheetColor: string | null;
   notFoundInSheet?: boolean;
+  sheetUpdated?: boolean;
+  sheetChangeSummary?: string | null;
   rawCells: any[] | null;
   createdAt: string;
   updatedAt: string;
@@ -71,6 +74,7 @@ export default function PartialPackagingPage() {
   const [isTagDropdownOpen, setIsTagDropdownOpen] = useState<boolean>(false);
 
   const scannerRef = useRef<any>(null);
+  const autoSyncedRef = useRef<boolean>(false);
 
   // Show temporary toast
   const showToast = (msg: string) => {
@@ -91,7 +95,10 @@ export default function PartialPackagingPage() {
         if (syncWithSheet) {
           await Promise.all([fetchSheetOrders(), fetchDictionaries()]);
           const missingCount = json.data.filter((p: any) => p.notFoundInSheet).length;
-          if (missingCount > 0) {
+          const editedCount = Array.isArray(json.newlyEditedOrders) ? json.newlyEditedOrders.length : 0;
+          if (editedCount > 0) {
+            showToast(`📝 ${editedCount}টি অর্ডার গুগল শিটে এডিট হয়েছে! হাইলাইট চেক করে POS পেপার আপডেট করুন।`);
+          } else if (missingCount > 0) {
             showToast(`⚠️ Synced: ${missingCount} order(s) not found in Google Sheet (see table)`);
           } else {
             showToast("Synced with Google Sheet successfully!");
@@ -139,6 +146,40 @@ export default function PartialPackagingPage() {
     fetchSheetOrders();
     fetchDictionaries();
   }, []);
+
+  // Auto-sync once when live sheetOrders reveals edits made in Google Sheet since last sync
+  useEffect(() => {
+    if (autoSyncedRef.current || isLoading || isSyncing) return;
+    if (partialPackages.length === 0 || sheetOrders.length === 0) return;
+
+    const sheetById = new Map<string, any>();
+    sheetOrders.forEach((o) => {
+      const id = String(o.colB || '').trim().toLowerCase();
+      if (id) sheetById.set(id, o);
+    });
+
+    const hasUnsyncedSheetChanges = partialPackages.some((pkg) => {
+      if (pkg.isFulfilled) return false;
+      const liveRow = sheetById.get(String(pkg.orderId || '').trim().toLowerCase());
+      if (!liveRow) return !pkg.notFoundInSheet;
+      const diff = detectSheetOrderDiff(
+        pkg,
+        liveRow.cells || [],
+        liveRow.colC,
+        liveRow.cells?.[3]?.value,
+        liveRow.cells?.[4]?.value,
+        liveRow.cells?.[5]?.value
+      );
+      return diff.hasChanges;
+    });
+
+    if (hasUnsyncedSheetChanges) {
+      autoSyncedRef.current = true;
+      fetchPartialPackages(true);
+    } else {
+      autoSyncedRef.current = true;
+    }
+  }, [partialPackages, sheetOrders, isLoading, isSyncing]);
 
   // Initialize html5-qrcode scanner when modal opens
   useEffect(() => {
@@ -306,18 +347,48 @@ export default function PartialPackagingPage() {
       ? existingPkg.serialNumber
       : getNextAvailableBagNumber(cleanId);
 
-    // Determine raw products
+    // Determine raw products & packed products (prefer live Google Sheet row if edited!)
     let rawProducts: { name: string; orderedQty: number }[] = [];
-    if (existingPkg && Array.isArray(existingPkg.rawProducts) && existingPkg.rawProducts.length > 0) {
+    const packedMap = new Map<string, number>();
+
+    let modalSheetUpdated = Boolean(existingPkg?.sheetUpdated);
+    let modalSheetChangeSummary = existingPkg?.sheetChangeSummary || "";
+
+    if (existingPkg && !existingPkg.isFulfilled && sheetOrder && sheetOrder.cells) {
+      const liveDiff = detectSheetOrderDiff(
+        existingPkg,
+        sheetOrder.cells,
+        sheetOrder.colC,
+        sheetOrder.cells?.[3]?.value,
+        sheetOrder.cells?.[4]?.value,
+        sheetOrder.cells?.[5]?.value
+      );
+      if (liveDiff.hasChanges) {
+        rawProducts = liveDiff.liveProducts;
+        liveDiff.adjustedPackedProducts.forEach(p =>
+          packedMap.set(String(p.name).trim().toLowerCase(), Number(p.packedQty) || 0)
+        );
+        modalSheetUpdated = true;
+        modalSheetChangeSummary = liveDiff.summary;
+      } else {
+        rawProducts = Array.isArray(existingPkg.rawProducts) && existingPkg.rawProducts.length > 0
+          ? existingPkg.rawProducts
+          : extractProductsFromCells(sheetOrder.cells);
+        if (Array.isArray(existingPkg.packedProducts)) {
+          existingPkg.packedProducts.forEach(p =>
+            packedMap.set(String(p.name).trim().toLowerCase(), Number(p.packedQty) || 0)
+          );
+        }
+      }
+    } else if (existingPkg && Array.isArray(existingPkg.rawProducts) && existingPkg.rawProducts.length > 0) {
       rawProducts = existingPkg.rawProducts;
+      if (Array.isArray(existingPkg.packedProducts)) {
+        existingPkg.packedProducts.forEach(p =>
+          packedMap.set(String(p.name).trim().toLowerCase(), Number(p.packedQty) || 0)
+        );
+      }
     } else if (sheetOrder && sheetOrder.cells) {
       rawProducts = extractProductsFromCells(sheetOrder.cells);
-    }
-
-    // Determine packed items
-    const packedMap = new Map<string, number>();
-    if (existingPkg && Array.isArray(existingPkg.packedProducts)) {
-      existingPkg.packedProducts.forEach(p => packedMap.set(String(p.name).trim().toLowerCase(), Number(p.packedQty) || 0));
     }
 
     const items: ProductItem[] = rawProducts.map(rp => ({
@@ -328,18 +399,20 @@ export default function PartialPackagingPage() {
 
     const orderContext = existingPkg ? {
       orderId: existingPkg.orderId,
-      colA: existingPkg.date,
+      colA: sheetOrder?.colA || existingPkg.date,
       rawDateScore: sheetOrder?.rawDateScore,
       colB: existingPkg.orderId,
-      colC: existingPkg.note,
-      colD: existingPkg.customerName,
-      colE: existingPkg.phone,
-      colF: existingPkg.address,
-      cells: existingPkg.rawCells,
-      rowIndex: existingPkg.rowIndex,
+      colC: sheetOrder?.colC ?? existingPkg.note,
+      colD: sheetOrder?.cells?.[3]?.value ?? existingPkg.customerName,
+      colE: sheetOrder?.cells?.[4]?.value ?? existingPkg.phone,
+      colF: sheetOrder?.cells?.[5]?.value ?? existingPkg.address,
+      cells: sheetOrder?.cells ?? existingPkg.rawCells,
+      rowIndex: sheetOrder?.originalRowIndex ?? existingPkg.rowIndex,
       serialNumber: assignedBag,
       assignedBagNumber: assignedBag,
-      isFulfilled: existingPkg.isFulfilled
+      isFulfilled: existingPkg.isFulfilled,
+      sheetUpdated: modalSheetUpdated,
+      sheetChangeSummary: modalSheetChangeSummary
     } : {
       orderId: sheetOrder.colB,
       colA: sheetOrder.colA,
@@ -353,7 +426,9 @@ export default function PartialPackagingPage() {
       rowIndex: sheetOrder.originalRowIndex,
       serialNumber: assignedBag,
       assignedBagNumber: assignedBag,
-      isFulfilled: false
+      isFulfilled: false,
+      sheetUpdated: false,
+      sheetChangeSummary: ""
     };
 
     setEditingOrder(orderContext);
@@ -476,6 +551,37 @@ export default function PartialPackagingPage() {
         fetchPartialPackages();
       } else {
         alert("Error: " + json.error);
+      }
+    } catch (err: any) {
+      alert("Error: " + err.message);
+    }
+  };
+
+  // Acknowledge Google Sheet edit (clear POS update highlight after physical POS is updated)
+  const handleAcknowledgeSheetUpdate = async (orderId: string) => {
+    try {
+      const res = await fetch('/api/partial', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ orderId, action: 'acknowledgeSheetUpdate' }),
+      });
+      const json = await res.json();
+      if (json.success) {
+        setPartialPackages(prev =>
+          prev.map(p =>
+            p.orderId === orderId
+              ? { ...p, sheetUpdated: false, sheetChangeSummary: null }
+              : p
+          )
+        );
+        if (editingOrder && editingOrder.orderId === orderId) {
+          setEditingOrder((prev: any) =>
+            prev ? { ...prev, sheetUpdated: false, sheetChangeSummary: "" } : prev
+          );
+        }
+        showToast(`Order ${orderId} marked as POS Updated!`);
+      } else {
+        alert("Error: " + (json.error || "Unknown error"));
       }
     } catch (err: any) {
       alert("Error: " + err.message);
@@ -879,7 +985,7 @@ export default function PartialPackagingPage() {
         <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mt-6">
           {/* Top Info & Quick Search */}
           <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-4 mb-6 flex flex-col md:flex-row justify-between items-center gap-4">
-            <div className="flex items-center gap-4">
+            <div className="flex flex-wrap items-center gap-4">
               <div className="flex items-center gap-2">
                 <span className="w-3.5 h-3.5 rounded-full bg-[#88f7af] border border-green-500 inline-block"></span>
                 <span className="text-xs font-bold text-gray-700">
@@ -892,6 +998,13 @@ export default function PartialPackagingPage() {
                   Fulfilled History: {partialPackages.filter(p => p.isFulfilled).length}
                 </span>
               </div>
+              {partialPackages.some(p => p.sheetUpdated && !p.isFulfilled) && (
+                <div className="flex items-center gap-1.5 bg-amber-100 border border-amber-400 text-amber-900 px-2.5 py-1 rounded-full animate-pulse">
+                  <span className="text-xs font-black">
+                    📝 Sheet Edited (Update POS): {partialPackages.filter(p => p.sheetUpdated && !p.isFulfilled).length}
+                  </span>
+                </div>
+              )}
             </div>
 
             {/* Quick manual entry input */}
@@ -988,6 +1101,8 @@ export default function PartialPackagingPage() {
                           className={`transition-colors ${
                             pkg.notFoundInSheet
                               ? 'bg-red-50/70 hover:bg-red-100/70 border-l-4 border-l-red-500'
+                              : pkg.sheetUpdated && !isFulfilled
+                              ? 'bg-amber-100/85 hover:bg-amber-200/75 border-l-4 border-l-amber-600'
                               : isFulfilled
                               ? 'bg-[#00ffff]/20 hover:bg-[#00ffff]/30'
                               : 'bg-white hover:bg-green-50/50'
@@ -1009,6 +1124,27 @@ export default function PartialPackagingPage() {
                           {/* 2. PRODUCTS & STATUS */}
                           <td className="p-3 border-r border-gray-200">
                             <div className="space-y-1">
+                              {pkg.sheetUpdated && !isFulfilled && (
+                                <div className="mb-2 p-2 rounded-lg bg-amber-50 border-2 border-amber-500 text-amber-950 shadow-sm space-y-1">
+                                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                                    <span className="text-[11px] font-black text-red-700 flex items-center gap-1 animate-pulse">
+                                      📝 SHEET EDITED — UPDATE POS!
+                                    </span>
+                                    <button
+                                      onClick={() => handleAcknowledgeSheetUpdate(pkg.orderId)}
+                                      className="bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-black px-2 py-0.5 rounded shadow transition"
+                                      title="পস পেপার আপডেট করা হয়ে গেলে এখানে ক্লিক করে হাইলাইট সরিয়ে ফেলুন"
+                                    >
+                                      ✓ POS Updated
+                                    </button>
+                                  </div>
+                                  {pkg.sheetChangeSummary && (
+                                    <p className="text-[11px] font-bold text-amber-950 leading-snug break-words">
+                                      {pkg.sheetChangeSummary}
+                                    </p>
+                                  )}
+                                </div>
+                              )}
                               <div className="flex items-center gap-2 mb-1">
                                 <span className={`text-[10px] font-black uppercase px-1.5 py-0.5 rounded ${
                                   isFulfilled ? 'bg-cyan-200 text-cyan-900' : 'bg-green-100 text-green-800 border border-green-300'
@@ -1581,6 +1717,29 @@ export default function PartialPackagingPage() {
               }`}>
                 <span>{NOTE_WARNING_REGEX.test(editingOrder.colC) ? '🚨 CRITICAL NOTE / HOLD:' : '📝 Note:'}</span>
                 <span>{editingOrder.colC}</span>
+              </div>
+            )}
+
+            {/* Sheet Edited Banner inside Modal */}
+            {editingOrder.sheetUpdated && !editingOrder.isFulfilled && (
+              <div className="p-3 bg-amber-100 border-b-2 border-amber-500 text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs space-y-0.5 flex-1 min-w-0">
+                  <div className="font-black text-red-700 flex items-center gap-1.5">
+                    <span>📝</span>
+                    <span>গুগল শিটে অর্ডার এডিট করা হয়েছে — আপনার হাতের পস পেপার আপডেট করুন!</span>
+                  </div>
+                  {editingOrder.sheetChangeSummary && (
+                    <div className="font-bold text-amber-950 break-words">
+                      {editingOrder.sheetChangeSummary}
+                    </div>
+                  )}
+                </div>
+                <button
+                  onClick={() => handleAcknowledgeSheetUpdate(editingOrder.orderId)}
+                  className="bg-amber-600 hover:bg-amber-700 text-white text-xs font-black px-3 py-1.5 rounded-lg shadow shrink-0"
+                >
+                  ✓ POS Updated
+                </button>
               </div>
             )}
 

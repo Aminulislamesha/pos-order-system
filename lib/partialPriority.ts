@@ -638,3 +638,144 @@ export function findPriorityConflictsByProductKey(
 
   return conflictsMap;
 }
+
+export interface SheetOrderDiffResult {
+  hasChanges: boolean;
+  productsChanged: boolean;
+  summary: string;
+  liveProducts: { name: string; orderedQty: number }[];
+  adjustedPackedProducts: { name: string; packedQty: number }[];
+}
+
+/**
+ * Compares a stored PartialPackage against a live Google Sheet row
+ * to detect any edits (products, quantities, note, customer, phone, address)
+ * and builds an adjusted packedProducts list + human-readable change summary.
+ */
+export function detectSheetOrderDiff(
+  pkg: {
+    rawProducts?: any;
+    packedProducts?: any;
+    note?: string | null;
+    customerName?: string | null;
+    phone?: string | null;
+    address?: string | null;
+  },
+  liveCells: any[],
+  liveColC: string | null | undefined,
+  liveColD: string | null | undefined,
+  liveColE: string | null | undefined,
+  liveColF: string | null | undefined
+): SheetOrderDiffResult {
+  const liveProducts = extractProductsFromSheetCells(liveCells);
+  const storedProducts: { name: string; orderedQty: number }[] = Array.isArray(pkg.rawProducts)
+    ? pkg.rawProducts.map((p: any) => ({
+        name: String(p?.name || '').trim(),
+        orderedQty: Number(p?.orderedQty) || 1,
+      }))
+    : [];
+
+  // Build maps by lowercase name for comparison (handling multiple lines if same name appears)
+  const buildProductCounts = (list: { name: string; orderedQty: number }[]) => {
+    const map = new Map<string, { displayName: string; qty: number }>();
+    list.forEach((p) => {
+      const k = p.name.trim().toLowerCase();
+      if (!k) return;
+      const existing = map.get(k);
+      if (existing) {
+        existing.qty += p.orderedQty;
+      } else {
+        map.set(k, { displayName: p.name.trim(), qty: p.orderedQty });
+      }
+    });
+    return map;
+  };
+
+  const oldMap = buildProductCounts(storedProducts);
+  const newMap = buildProductCounts(liveProducts);
+
+  const removed: string[] = [];
+  const added: string[] = [];
+  const qtyChanged: string[] = [];
+
+  for (const [k, oldEntry] of oldMap.entries()) {
+    const newEntry = newMap.get(k);
+    if (!newEntry) {
+      removed.push(`${oldEntry.displayName} (x${oldEntry.qty})`);
+    } else if (newEntry.qty !== oldEntry.qty) {
+      qtyChanged.push(`${newEntry.displayName}: x${oldEntry.qty} → x${newEntry.qty}`);
+    }
+  }
+
+  for (const [k, newEntry] of newMap.entries()) {
+    if (!oldMap.has(k)) {
+      added.push(`${newEntry.displayName} (x${newEntry.qty})`);
+    }
+  }
+
+  const productsChanged = removed.length > 0 || added.length > 0 || qtyChanged.length > 0;
+  const changeParts: string[] = [];
+
+  if (removed.length > 0 && added.length > 0 && qtyChanged.length === 0) {
+    changeParts.push(`Changed: ${removed.join(', ')} → ${added.join(', ')}`);
+  } else {
+    if (removed.length > 0) changeParts.push(`Removed: ${removed.join(', ')}`);
+    if (added.length > 0) changeParts.push(`Added: ${added.join(', ')}`);
+    if (qtyChanged.length > 0) changeParts.push(`Qty: ${qtyChanged.join(', ')}`);
+  }
+
+  const norm = (v: any) => String(v || '').trim();
+  const oldNote = norm(pkg.note);
+  const newNote = norm(liveColC);
+  if (oldNote !== newNote) {
+    changeParts.push(`Note: "${oldNote || '—'}" → "${newNote || '—'}"`);
+  }
+
+  const oldName = norm(pkg.customerName);
+  const newName = norm(liveColD);
+  if (oldName !== newName) {
+    changeParts.push(`Customer updated`);
+  }
+
+  const oldPhone = norm(pkg.phone);
+  const newPhone = norm(liveColE);
+  if (oldPhone !== newPhone) {
+    changeParts.push(`Phone updated`);
+  }
+
+  const oldAddress = norm(pkg.address);
+  const newAddress = norm(liveColF);
+  if (oldAddress !== newAddress) {
+    changeParts.push(`Address updated`);
+  }
+
+  // Adjust packedProducts to keep valid packed quantities for unchanged items,
+  // clamp if orderedQty decreased, and remove items no longer in the sheet order.
+  const oldPackedMap = new Map<string, number>();
+  if (Array.isArray(pkg.packedProducts)) {
+    pkg.packedProducts.forEach((pp: any) => {
+      const k = String(pp?.name || '').trim().toLowerCase();
+      if (k) {
+        oldPackedMap.set(k, (oldPackedMap.get(k) || 0) + (Number(pp?.packedQty) || 0));
+      }
+    });
+  }
+
+  const adjustedPackedProducts = liveProducts.map((lp) => {
+    const k = lp.name.trim().toLowerCase();
+    const prevPacked = oldPackedMap.get(k) || 0;
+    const clamped = Math.max(0, Math.min(lp.orderedQty, prevPacked));
+    return {
+      name: lp.name,
+      packedQty: clamped,
+    };
+  });
+
+  return {
+    hasChanges: changeParts.length > 0,
+    productsChanged,
+    summary: changeParts.join(' | '),
+    liveProducts,
+    adjustedPackedProducts,
+  };
+}

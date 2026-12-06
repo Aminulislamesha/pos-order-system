@@ -244,9 +244,11 @@ model PartialPackage {
   packedProducts  Json      // [{ name: string, packedQty: number }]
   isFulfilled     Boolean   @default(false)
   fulfilledAt     DateTime?
-  sheetColor      String?   // "#88f7af" or "#00FFFF"
-  notFoundInSheet Boolean   @default(false)
-  rawCells        Json?     // Full sheet cells array for rendering all sheet columns
+  sheetColor         String?   // "#88f7af" or "#00FFFF"
+  notFoundInSheet    Boolean   @default(false)
+  sheetUpdated       Boolean   @default(false)
+  sheetChangeSummary String?
+  rawCells           Json?     // Full sheet cells array for rendering all sheet columns
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 

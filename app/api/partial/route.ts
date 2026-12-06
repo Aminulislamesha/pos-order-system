@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { google } from 'googleapis';
 import { prisma } from '@/lib/prisma';
-import { getOrderTimestampDhaka } from '@/lib/partialPriority';
+import { detectSheetOrderDiff, getOrderTimestampDhaka } from '@/lib/partialPriority';
 
 export const dynamic = 'force-dynamic';
 
@@ -182,6 +182,7 @@ export async function GET(request: Request) {
     const doSync = url.searchParams.get('sync') === 'true';
 
     let packages = await prisma.partialPackage.findMany();
+    const newlyEditedOrders: string[] = [];
 
     if (doSync && packages.length > 0) {
       try {
@@ -196,7 +197,7 @@ export async function GET(request: Request) {
 
         const rows = response.data.sheets?.[0]?.data?.[0]?.rowData || [];
 
-        // Build orderId -> { rowIndex, rowData, isCyan } map from live sheet
+        // Build orderIdLower -> { rowIndex, rowData, isCyan } map from live sheet
         const liveOrdersMap = new Map<string, { rowIndex: number; row: any; isCyan: boolean }>();
 
         rows.forEach((row: any, rIdx: number) => {
@@ -218,12 +219,12 @@ export async function GET(request: Request) {
             );
           });
 
-          liveOrdersMap.set(orderId, { rowIndex: rIdx, row, isCyan });
+          liveOrdersMap.set(orderId.toLowerCase(), { rowIndex: rIdx, row, isCyan });
         });
 
-        // Update DB records where row indices or sheet status changed
+        // Update DB records where row indices, products, customer details, or sheet status changed
         for (const pkg of packages) {
-          const liveData = liveOrdersMap.get(pkg.orderId);
+          const liveData = liveOrdersMap.get(String(pkg.orderId || '').trim().toLowerCase());
           if (liveData) {
             let needsUpdate = false;
             const updatePayload: any = {};
@@ -238,28 +239,8 @@ export async function GET(request: Request) {
               needsUpdate = true;
             }
 
-            // If row in Google Sheet has become Cyan directly, mark fulfilled!
-            if (liveData.isCyan && !pkg.isFulfilled) {
-              updatePayload.isFulfilled = true;
-              updatePayload.fulfilledAt = new Date();
-              updatePayload.previousSerial = pkg.serialNumber || pkg.previousSerial;
-              updatePayload.serialNumber = null;
-              updatePayload.sheetColor = '#00FFFF';
-              needsUpdate = true;
-            }
-
-            // Sync Col C note
-            const colCCell = liveData.row.values?.[2];
-            const liveNote = String(
-              colCCell?.formattedValue || colCCell?.userEnteredValue?.stringValue || ''
-            ).trim();
-            if (liveNote && liveNote !== pkg.note) {
-              updatePayload.note = liveNote;
-              needsUpdate = true;
-            }
-
-            // Sync cells data for UI
-            const cells = liveData.row.values.map((cell: any) => {
+            // Build cells array first so we can detect any edits accurately
+            const cells = (liveData.row.values || []).map((cell: any) => {
               const value =
                 cell?.formattedValue ||
                 cell?.userEnteredValue?.stringValue ||
@@ -285,6 +266,53 @@ export async function GET(request: Request) {
                 note: cell?.note || null,
               };
             });
+
+            const liveDate = String(cells[0]?.value || '').trim();
+            const liveNote = String(cells[2]?.value || '').trim();
+            const liveCustomer = String(cells[3]?.value || '').trim();
+            const livePhone = String(cells[4]?.value || '').trim();
+            const liveAddress = String(cells[5]?.value || '').trim();
+
+            if (liveDate && liveDate !== String(pkg.date || '').trim()) {
+              updatePayload.date = liveDate;
+              needsUpdate = true;
+            }
+
+            // If row in Google Sheet has become Cyan directly, mark fulfilled!
+            if (liveData.isCyan && !pkg.isFulfilled) {
+              updatePayload.isFulfilled = true;
+              updatePayload.fulfilledAt = new Date();
+              updatePayload.previousSerial = pkg.serialNumber || pkg.previousSerial;
+              updatePayload.serialNumber = null;
+              updatePayload.sheetColor = '#00FFFF';
+              updatePayload.sheetUpdated = false;
+              updatePayload.sheetChangeSummary = null;
+              needsUpdate = true;
+            } else if (!pkg.isFulfilled && !liveData.isCyan) {
+              // Detect any edits in products, quantities, note, customer, phone, or address
+              const diff = detectSheetOrderDiff(
+                pkg,
+                cells,
+                liveNote,
+                liveCustomer,
+                livePhone,
+                liveAddress
+              );
+
+              if (diff.hasChanges) {
+                updatePayload.rawProducts = diff.liveProducts;
+                updatePayload.packedProducts = diff.adjustedPackedProducts;
+                updatePayload.note = liveNote;
+                updatePayload.customerName = liveCustomer;
+                updatePayload.phone = livePhone;
+                updatePayload.address = liveAddress;
+                updatePayload.sheetUpdated = true;
+                updatePayload.sheetChangeSummary = diff.summary;
+                needsUpdate = true;
+                newlyEditedOrders.push(pkg.orderId);
+              }
+            }
+
             updatePayload.rawCells = cells;
             needsUpdate = true;
 
@@ -312,7 +340,11 @@ export async function GET(request: Request) {
       }
     }
 
-    return NextResponse.json({ success: true, data: sortPartialPackages(packages) });
+    return NextResponse.json({
+      success: true,
+      data: sortPartialPackages(packages),
+      newlyEditedOrders,
+    });
   } catch (error: any) {
     console.error('Error fetching partial packages:', error);
     return NextResponse.json({ success: false, error: error.message }, { status: 500 });
@@ -429,6 +461,7 @@ export async function POST(request: Request) {
           fulfilledAt: isFulfilled ? (existing?.fulfilledAt ?? new Date()) : null,
           sheetColor,
           notFoundInSheet: false,
+          ...(isFulfilled ? { sheetUpdated: false, sheetChangeSummary: null } : {}),
           rawCells: orderData?.cells ?? existing?.rawCells,
         },
       });
@@ -485,6 +518,37 @@ export async function POST(request: Request) {
     }
   } catch (error: any) {
     console.error('Error in POST /api/partial:', error);
+    return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+  }
+}
+
+// -------------------------------------------------------------
+// PATCH: Acknowledge sheet edit (clear POS update highlight)
+// -------------------------------------------------------------
+export async function PATCH(request: Request) {
+  try {
+    const body = await request.json();
+    const { orderId, action } = body;
+
+    if (action === 'acknowledgeAllSheetUpdates') {
+      const res = await prisma.partialPackage.updateMany({
+        where: { sheetUpdated: true },
+        data: { sheetUpdated: false, sheetChangeSummary: null },
+      });
+      return NextResponse.json({ success: true, count: res.count });
+    }
+
+    if (action === 'acknowledgeSheetUpdate' && orderId) {
+      const updated = await prisma.partialPackage.update({
+        where: { orderId: String(orderId).trim() },
+        data: { sheetUpdated: false, sheetChangeSummary: null },
+      });
+      return NextResponse.json({ success: true, data: updated });
+    }
+
+    return NextResponse.json({ success: false, error: 'Invalid PATCH action or missing orderId' }, { status: 400 });
+  } catch (error: any) {
+    console.error('Error in PATCH /api/partial:', error);
     return NextResponse.json({ success: false, error: error.message }, { status: 500 });
   }
 }
