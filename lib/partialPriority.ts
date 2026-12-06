@@ -203,9 +203,9 @@ export function isCellPartial(cell: any): boolean {
 }
 
 /**
- * Applies the exact same inclusion & exclusion rules as Factory Report
- * (excludes cancelled, hold, see message, unreachable, see wa, number off, see whatsapp, strikethrough,
- *  cyan, partial, and unconfirmed NN orders).
+ * Applies Pending & Priority inclusion & exclusion rules:
+ * Excludes cancelled, hold, see message, unreachable, see wa, number off, see whatsapp,
+ * cyan, partial, and unconfirmed NN orders. Strikethrough (printed POS) orders remain included if unfulfilled.
  */
 export function isValidUnfulfilledSheetOrder(
   row: any,
@@ -221,10 +221,9 @@ export function isValidUnfulfilledSheetOrder(
   const cells: any[] = Array.isArray(row.cells) ? row.cells : [];
   const checkSlice = cells.slice(7, 13);
 
-  const isStrikethrough = checkSlice.some((c) => Boolean(c?.strikethrough));
   const isCyan = checkSlice.some((c) => isCellCyan(c));
   const isPartial = checkSlice.some((c) => isCellPartial(c));
-  if (isStrikethrough || isCyan || isPartial) return false;
+  if (isCyan || isPartial) return false;
 
   const colC = String(row.colC || '').trim();
   const colCLower = colC.toLowerCase();
