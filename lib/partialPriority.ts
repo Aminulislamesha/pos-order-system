@@ -77,9 +77,10 @@ export function getISODate(serialOrDate: any): string {
 
   const str = String(serialOrDate).trim();
 
-  // Direct ISO prefix match (e.g. "2026-10-28 23:45:33 +0600" or "2026-12-04")
+  // Direct ISO prefix match (e.g. "2026-10-28 23:45:33 +0600" or "2026-12-04 12:40")
+  // Note: skip if it ends with Z (explicit UTC timestamp) so Z timestamps convert to Asia/Dhaka
   const isoPrefix = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
-  if (isoPrefix) {
+  if (isoPrefix && !/z$/i.test(str)) {
     return `${isoPrefix[1]}-${isoPrefix[2].padStart(2, '0')}-${isoPrefix[3].padStart(2, '0')}`;
   }
 
@@ -112,6 +113,41 @@ export function addDaysISO(isoDate: string, deltaDays: number): string {
   const [y, m, d] = isoDate.split('-').map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
   return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+}
+
+/**
+ * Parses a sheet date string or Excel serial into a Dhaka-consistent UTC epoch ms timestamp
+ * (so "2026-12-06 12:40" without offset is treated as +06:00, matching "+0600" strings).
+ */
+export function getOrderTimestampDhaka(dateStr: string | null | undefined, fallbackRow: number = 0): number {
+  if (!dateStr) return fallbackRow || 0;
+  const num = Number(dateStr);
+  if (!isNaN(num) && num > 40000) {
+    // Google Sheet serial days are in local Dhaka wall-clock time; shift -6h to align with UTC epoch ms
+    return new Date(Date.UTC(1899, 11, 30)).getTime() + num * 86400000 - 6 * 3600000;
+  }
+  const str = String(dateStr).trim();
+
+  // ISO with date + optional time, no explicit timezone offset -> interpret in Asia/Dhaka (+06:00)
+  const isoNoTz = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
+  if (isoNoTz) {
+    const [, y, m, d, hh = '00', mm = '00', ss = '00'] = isoNoTz;
+    return Date.parse(
+      `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}T${hh.padStart(2, '0')}:${mm}:${ss}+06:00`
+    );
+  }
+
+  const parts = str.match(/(\d{1,2})\/(\d{1,2})\/(\d{2,4})/);
+  if (parts) {
+    const day = parts[1].padStart(2, '0');
+    const month = parts[2].padStart(2, '0');
+    const year = parts[3].length === 2 ? '20' + parts[3] : parts[3];
+    return Date.parse(`${year}-${month}-${day}T00:00:00+06:00`);
+  }
+
+  const cleanStr = str.replace(/at\s+/i, '');
+  const d = new Date(cleanStr);
+  return isNaN(d.getTime()) ? (fallbackRow || 0) : d.getTime();
 }
 
 /**
@@ -404,7 +440,7 @@ export function getPendingPriorityOrders(
     if (!isValidUnfulfilledSheetOrder(row, partialOrderIdsLower)) continue;
 
     const orderId = String(row.colB || '').trim();
-    const orderDateISO = getISODate(row.colA);
+    const orderDateISO = getISODate(row.rawDateScore ?? row.colA);
     const ageDays = orderDateISO ? diffDaysISO(todayISO, orderDateISO) : null;
     const rank = getOrderPriorityRank(row.colC, orderDateISO, todayISO);
 
@@ -452,7 +488,7 @@ export function getPendingPriorityOrders(
  * to find strictly higher-priority orders needing any product in the scanned modal order.
  */
 export function findPriorityConflictsByProductKey(
-  scannedOrder: { orderId: string; colA?: string | null; colC?: string | null },
+  scannedOrder: { orderId: string; colA?: string | null; rawDateScore?: string | number | null; colC?: string | null },
   modalProductNames: string[],
   partialPackages: any[],
   sheetOrders: any[],
@@ -468,7 +504,7 @@ export function findPriorityConflictsByProductKey(
   if (targetKeys.size === 0) return {};
 
   const scannedIdLower = String(scannedOrder.orderId || '').trim().toLowerCase();
-  const scannedDateISO = getISODate(scannedOrder.colA);
+  const scannedDateISO = getISODate(scannedOrder.rawDateScore ?? scannedOrder.colA);
   const scannedRank = getOrderPriorityRank(scannedOrder.colC, scannedDateISO, todayISO);
 
   // Build quick map of live sheet rows by orderId for freshest colC / colA lookup
@@ -505,7 +541,7 @@ export function findPriorityConflictsByProductKey(
     }
 
     const effectiveNote = String(liveSheetRow?.colC ?? pkg.note ?? '').trim();
-    const effectiveDateRaw = liveSheetRow?.colA ?? pkg.date ?? '';
+    const effectiveDateRaw = liveSheetRow?.rawDateScore ?? liveSheetRow?.colA ?? pkg.date ?? '';
 
     // Exclude cancelled/hold/strikethrough if live sheet row exists and is excluded
     if (
@@ -563,7 +599,7 @@ export function findPriorityConflictsByProductKey(
     if (!rowId || rowId.toLowerCase() === scannedIdLower) continue;
     if (!isValidUnfulfilledSheetOrder(row, partialOrderIdsLower)) continue;
 
-    const rowDateISO = getISODate(row.colA);
+    const rowDateISO = getISODate(row.rawDateScore ?? row.colA);
     const rowRank = getOrderPriorityRank(row.colC, rowDateISO, todayISO);
 
     if (compareOrderPriority(rowRank, scannedRank) >= 0) {

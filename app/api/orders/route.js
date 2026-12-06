@@ -62,6 +62,7 @@ export async function GET() {
         colA: cells[0]?.value || "", 
         colB: cells[1]?.value || "", 
         colC: cells[2]?.value || "", 
+        rawDateScore: row.values[0]?.userEnteredValue?.numberValue || row.values[0]?.userEnteredValue?.stringValue || cells[0]?.value || "",
         cells: cells 
       };
     }).filter(row => row && (row.colA !== "" || row.colB !== "")); 

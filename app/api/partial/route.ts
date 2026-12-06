@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { google } from 'googleapis';
 import { prisma } from '@/lib/prisma';
+import { getOrderTimestampDhaka } from '@/lib/partialPriority';
 
 export const dynamic = 'force-dynamic';
 
@@ -140,26 +141,6 @@ function parseTagInfo(note: string | null) {
   return { type: 3, day: Infinity };
 }
 
-// Helper to get chronological timestamp for "oldest orders first"
-function getOrderTimestamp(dateStr: string | null, fallbackRow: number = 0): number {
-  if (!dateStr) return fallbackRow || 0;
-  const num = Number(dateStr);
-  if (!isNaN(num) && num > 40000) {
-    return new Date(Date.UTC(1899, 11, 30)).getTime() + num * 86400000;
-  }
-  const str = String(dateStr).trim();
-  const parts = str.match(/(\d+)\/(\d+)\/(\d+)/);
-  if (parts) {
-    const day = parseInt(parts[1], 10);
-    const month = parseInt(parts[2], 10) - 1;
-    const year = parts[3].length === 2 ? 2000 + parseInt(parts[3], 10) : parseInt(parts[3], 10);
-    return new Date(year, month, day).getTime();
-  }
-  const cleanStr = str.replace(/at\s+/i, '');
-  const d = new Date(cleanStr);
-  return isNaN(d.getTime()) ? (fallbackRow || 0) : d.getTime();
-}
-
 // Sort: VU orders first, then D orders, then oldest orders first
 function sortPartialPackages<T extends { note: string | null; date: string | null; rowIndex?: number; isFulfilled: boolean }>(packages: T[]): T[] {
   return [...packages].sort((a, b) => {
@@ -182,8 +163,8 @@ function sortPartialPackages<T extends { note: string | null; date: string | nul
     }
 
     // 3. Oldest orders first (smaller timestamp = earlier / older)
-    const timeA = getOrderTimestamp(a.date, a.rowIndex);
-    const timeB = getOrderTimestamp(b.date, b.rowIndex);
+    const timeA = getOrderTimestampDhaka(a.date, a.rowIndex);
+    const timeB = getOrderTimestampDhaka(b.date, b.rowIndex);
     if (timeA !== timeB) {
       return timeA - timeB;
     }

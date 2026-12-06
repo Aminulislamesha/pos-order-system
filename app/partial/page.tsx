@@ -8,6 +8,7 @@ import {
 import {
   getDhakaTodayISO,
   getISODate,
+  getOrderTimestampDhaka,
   isThursdayISO,
   getPendingPriorityOrders,
   findPriorityConflictsByProductKey,
@@ -328,6 +329,7 @@ export default function PartialPackagingPage() {
     const orderContext = existingPkg ? {
       orderId: existingPkg.orderId,
       colA: existingPkg.date,
+      rawDateScore: sheetOrder?.rawDateScore,
       colB: existingPkg.orderId,
       colC: existingPkg.note,
       colD: existingPkg.customerName,
@@ -341,6 +343,7 @@ export default function PartialPackagingPage() {
     } : {
       orderId: sheetOrder.colB,
       colA: sheetOrder.colA,
+      rawDateScore: sheetOrder.rawDateScore,
       colB: sheetOrder.colB,
       colC: sheetOrder.colC,
       colD: sheetOrder.cells?.[3]?.value || "",
@@ -571,7 +574,7 @@ export default function PartialPackagingPage() {
 
   // Filtered active partial packages for shortages
   const filteredPartialOrdersForShortages = useMemo(() => {
-    const todayStr = new Date().toLocaleDateString('en-CA');
+    const todayStr = getDhakaTodayISO();
 
     return partialPackages.filter(pkg => {
       // Shortages only apply to unfulfilled packages
@@ -679,26 +682,6 @@ export default function PartialPackagingPage() {
     return { type: 3, day: Infinity };
   };
 
-  // Helper to get chronological timestamp for "oldest orders first"
-  const getOrderTimestamp = (dateStr: string | null, fallbackRow: number = 0): number => {
-    if (!dateStr) return fallbackRow || 0;
-    const num = Number(dateStr);
-    if (!isNaN(num) && num > 40000) {
-      return new Date(Date.UTC(1899, 11, 30)).getTime() + num * 86400000;
-    }
-    const str = String(dateStr).trim();
-    const parts = str.match(/(\d+)\/(\d+)\/(\d+)/);
-    if (parts) {
-      const day = parseInt(parts[1], 10);
-      const month = parseInt(parts[2], 10) - 1;
-      const year = parts[3].length === 2 ? 2000 + parseInt(parts[3], 10) : parseInt(parts[3], 10);
-      return new Date(year, month, day).getTime();
-    }
-    const cleanStr = str.replace(/at\s+/i, '');
-    const d = new Date(cleanStr);
-    return isNaN(d.getTime()) ? (fallbackRow || 0) : d.getTime();
-  };
-
   // Sort: VU orders first, then D orders, then oldest orders first
   const sortPartialPackages = (list: PartialPackageRecord[]): PartialPackageRecord[] => {
     return [...list].sort((a, b) => {
@@ -721,8 +704,8 @@ export default function PartialPackagingPage() {
       }
 
       // 3. Oldest orders first (smaller timestamp = earlier / older)
-      const timeA = getOrderTimestamp(a.date, a.rowIndex);
-      const timeB = getOrderTimestamp(b.date, b.rowIndex);
+      const timeA = getOrderTimestampDhaka(a.date, a.rowIndex);
+      const timeB = getOrderTimestampDhaka(b.date, b.rowIndex);
       if (timeA !== timeB) {
         return timeA - timeB;
       }
@@ -785,6 +768,7 @@ export default function PartialPackagingPage() {
       {
         orderId: editingOrder.orderId,
         colA: editingOrder.colA,
+        rawDateScore: editingOrder.rawDateScore,
         colC: editingOrder.colC,
       },
       modalProducts.map(p => p.name),
@@ -1572,7 +1556,7 @@ export default function PartialPackagingPage() {
                   )}
                   {editingOrder.colA && (
                     <span className="bg-gray-800 text-gray-200 border border-gray-600 font-mono text-xs px-2 py-0.5 rounded">
-                      📅 {getISODate(editingOrder.colA) || editingOrder.colA}
+                      📅 {getISODate(editingOrder.rawDateScore ?? editingOrder.colA) || editingOrder.colA}
                     </span>
                   )}
                 </div>
