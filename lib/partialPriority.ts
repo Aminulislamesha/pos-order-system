@@ -410,6 +410,9 @@ export function compareOrderPriority(a: PriorityRank, b: PriorityRank): number {
     if (a.tagDateISO && b.tagDateISO && a.tagDateISO !== b.tagDateISO) {
       return a.tagDateISO.localeCompare(b.tagDateISO);
     }
+    if (a.tier === 8 && a.tagKind !== b.tagKind) {
+      return a.tagKind === 'VU' ? -1 : 1;
+    }
   }
 
   if (a.orderDateISO && b.orderDateISO && a.orderDateISO !== b.orderDateISO) {
@@ -417,6 +420,42 @@ export function compareOrderPriority(a: PriorityRank, b: PriorityRank): number {
   }
 
   return 0;
+}
+
+/**
+ * Sorts PartialPackage records for the Main Partial Table according to:
+ * Active before Fulfilled -> VU (Past) > D (Past) > VU (Today) > D (Today) > [Thu->Fri VU > Fri D] > Oldest Date > Future VU/D.
+ */
+export function sortPartialPackagesByPriority<
+  T extends {
+    note: string | null;
+    date: string | null;
+    rowIndex?: number;
+    serialNumber?: number | null;
+    isFulfilled: boolean;
+  }
+>(packages: T[], todayISO: string = getDhakaTodayISO()): T[] {
+  return [...packages].sort((a, b) => {
+    if (a.isFulfilled !== b.isFulfilled) {
+      return a.isFulfilled ? 1 : -1;
+    }
+
+    const rankA = getOrderPriorityRank(a.note, a.date || '', todayISO);
+    const rankB = getOrderPriorityRank(b.note, b.date || '', todayISO);
+
+    const cmp = compareOrderPriority(rankA, rankB);
+    if (cmp !== 0) {
+      return cmp;
+    }
+
+    const timeA = getOrderTimestampDhaka(a.date, a.rowIndex);
+    const timeB = getOrderTimestampDhaka(b.date, b.rowIndex);
+    if (timeA !== timeB) {
+      return timeA - timeB;
+    }
+
+    return (a.rowIndex || 0) - (b.rowIndex || 0);
+  });
 }
 
 /**

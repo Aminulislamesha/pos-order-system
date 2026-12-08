@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { google } from 'googleapis';
 import { prisma } from '@/lib/prisma';
-import { detectSheetOrderDiff, getOrderTimestampDhaka } from '@/lib/partialPriority';
+import { detectSheetOrderDiff, sortPartialPackagesByPriority } from '@/lib/partialPriority';
 
 export const dynamic = 'force-dynamic';
 
@@ -116,61 +116,6 @@ async function getNextAvailableSerial(excludeOrderId?: string): Promise<number> 
     candidate++;
   }
   return candidate;
-}
-
-// Helper to parse VU / D tag and dispatch day for priority ordering
-function parseTagInfo(note: string | null) {
-  if (!note) return { type: 3, day: Infinity };
-  const str = String(note).trim();
-
-  // 1. Check VU first (e.g. VU15, VU 15, VU-15, VU)
-  const vuMatch = str.match(/\bvu[-\s]*(\d*)\b/i);
-  if (vuMatch) {
-    const day = vuMatch[1] ? parseInt(vuMatch[1], 10) : 0;
-    return { type: 1, day };
-  }
-
-  // 2. Check D or dispatch (e.g. D15, D 15, D-15, dispatch 15)
-  const dMatch = str.match(/\b(?:d|dispatch)[-\s]*(\d+)\b/i);
-  if (dMatch) {
-    const day = parseInt(dMatch[1], 10);
-    return { type: 2, day };
-  }
-
-  // 3. Other orders
-  return { type: 3, day: Infinity };
-}
-
-// Sort: VU orders first, then D orders, then oldest orders first
-function sortPartialPackages<T extends { note: string | null; date: string | null; rowIndex?: number; isFulfilled: boolean }>(packages: T[]): T[] {
-  return [...packages].sort((a, b) => {
-    // Active orders before Fulfilled orders
-    if (a.isFulfilled !== b.isFulfilled) {
-      return a.isFulfilled ? 1 : -1;
-    }
-
-    const tagA = parseTagInfo(a.note);
-    const tagB = parseTagInfo(b.note);
-
-    // 1. VU orders (type 1) before D orders (type 2) before Other orders (type 3)
-    if (tagA.type !== tagB.type) {
-      return tagA.type - tagB.type;
-    }
-
-    // 2. Within VU or D orders, sort by dispatch day ascending
-    if (tagA.day !== tagB.day) {
-      return tagA.day - tagB.day;
-    }
-
-    // 3. Oldest orders first (smaller timestamp = earlier / older)
-    const timeA = getOrderTimestampDhaka(a.date, a.rowIndex);
-    const timeB = getOrderTimestampDhaka(b.date, b.rowIndex);
-    if (timeA !== timeB) {
-      return timeA - timeB;
-    }
-
-    return (a.rowIndex || 0) - (b.rowIndex || 0);
-  });
 }
 
 // -------------------------------------------------------------
@@ -342,7 +287,7 @@ export async function GET(request: Request) {
 
     return NextResponse.json({
       success: true,
-      data: sortPartialPackages(packages),
+      data: sortPartialPackagesByPriority(packages),
       newlyEditedOrders,
     });
   } catch (error: any) {
