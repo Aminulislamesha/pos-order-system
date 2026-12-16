@@ -68,6 +68,7 @@ export default function POSDashboard() {
   const [activeFactoryFilters, setActiveFactoryFilters] = useState<string[]>([]);
   const [activeFactoryInclusions, setActiveFactoryInclusions] = useState<string[]>([]);
   const [selectedFactoryDates, setSelectedFactoryDates] = useState<string[]>([]);
+  const [deductInventory, setDeductInventory] = useState<boolean>(true);
   const [factoryData, setFactoryData] = useState<{availableFilters: string[], orders: any[], factoryList: any[], hasPartialOrders?: boolean}>({availableFilters: [], orders: [], factoryList: [], hasPartialOrders: false});
   const [factoryLoading, setFactoryLoading] = useState(false);
   const [isDragging, setIsDragging] = useState<boolean>(false);
@@ -102,7 +103,7 @@ export default function POSDashboard() {
     if (activeView === "factoryReport") {
       setFactoryLoading(true);
       const todayStr = new Date().toLocaleDateString('en-CA');
-      fetch(`/api/inventory/factory-shortages?filters=${activeFactoryFilters.join(',')}&dates=${selectedFactoryDates.join(',')}&inclusions=${activeFactoryInclusions.join(',')}&today=${todayStr}`)
+      fetch(`/api/inventory/factory-shortages?filters=${activeFactoryFilters.join(',')}&dates=${selectedFactoryDates.join(',')}&inclusions=${activeFactoryInclusions.join(',')}&today=${todayStr}&deductInventory=${deductInventory}`)
         .then(res => res.json())
         .then(json => {
           if (json.success) setFactoryData(json.data);
@@ -113,7 +114,7 @@ export default function POSDashboard() {
           setFactoryLoading(false);
         });
     }
-  }, [activeView, activeFactoryFilters, selectedFactoryDates, activeFactoryInclusions]);
+  }, [activeView, activeFactoryFilters, selectedFactoryDates, activeFactoryInclusions, deductInventory]);
 
   const formatGoogleDate = (serial: string | number) => {
     if (!serial) return "";
@@ -847,7 +848,30 @@ export default function POSDashboard() {
                   <div className="bg-green-600 text-white p-2 rounded shadow-sm">📊</div>
                   <h2 className="text-xl font-bold text-gray-800">Factory Production Sheet</h2>
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={() => {
+                      setDeductInventory(prev => !prev);
+                      setSelectedFactoryRows([]);
+                    }}
+                    className={`px-3.5 py-1.5 rounded text-sm font-bold border transition flex items-center gap-2 shadow-sm ${
+                      deductInventory
+                        ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-700'
+                        : 'bg-gray-100 hover:bg-gray-200 text-gray-700 border-gray-300'
+                    }`}
+                    title={
+                      deductInventory
+                        ? 'ON: Current inventory is subtracted from the factory list. Click to turn OFF.'
+                        : 'OFF: Current inventory is NOT subtracted. Click to turn ON.'
+                    }
+                  >
+                    <span>📦 Minus Inventory:</span>
+                    <span className={`px-1.5 py-0.5 rounded text-xs font-black ${
+                      deductInventory ? 'bg-white text-emerald-800' : 'bg-gray-300 text-gray-800'
+                    }`}>
+                      {deductInventory ? 'ON' : 'OFF'}
+                    </span>
+                  </button>
                   <button onClick={() => window.print()} className="bg-gray-100 border border-gray-300 text-gray-700 px-4 py-1.5 rounded hover:bg-gray-200 text-sm font-semibold transition">
                     🖨️ Print {selectedFactoryRows.length > 0 ? "Selected" : "All"}
                   </button>

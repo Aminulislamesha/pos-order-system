@@ -14,6 +14,7 @@ export async function GET(request: Request) {
     const inclusionsParam = url.searchParams.get('inclusions');
     const activeInclusions = inclusionsParam ? inclusionsParam.split(',').filter(Boolean).map(x => x.toLowerCase()) : [];
     const todayParam = url.searchParams.get('today');
+    const deductInventory = url.searchParams.get('deductInventory') !== 'false';
 
     // Helper to determine today's date in YYYY-MM-DD
     const getTodayDateStr = () => {
@@ -263,7 +264,9 @@ export async function GET(request: Request) {
     const aliasMap = new Map<string, any>(); // raw name lowercase -> canonical Product
 
     products.forEach((p: any) => {
-      const total = p.inventory.reduce((sum: number, inv: any) => sum + inv.quantity, 0);
+      const total = deductInventory
+        ? p.inventory.reduce((sum: number, inv: any) => sum + inv.quantity, 0)
+        : 0;
       inventoryPool.set(p.id, total);
       aliasMap.set(p.name.toLowerCase(), p);
       p.aliases.forEach((a: any) => aliasMap.set(a.alias.toLowerCase(), p));
