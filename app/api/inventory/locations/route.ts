@@ -48,6 +48,32 @@ export async function POST(request: Request) {
   }
 }
 
+export async function PATCH(request: Request) {
+  try {
+    const body = await request.json();
+    const { id, name, notes } = body;
+
+    if (!id || !name || !String(name).trim()) {
+      return NextResponse.json({ success: false, error: "Location ID and name are required" }, { status: 400 });
+    }
+
+    const updated = await prisma.location.update({
+      where: { id: String(id) },
+      data: {
+        name: String(name).trim(),
+        ...(notes !== undefined ? { notes: notes ? String(notes).trim() : null } : {})
+      }
+    });
+
+    return NextResponse.json({ success: true, data: updated });
+  } catch (error: any) {
+    if (error.code === 'P2002') {
+      return NextResponse.json({ success: false, error: "A location with this name already exists." }, { status: 400 });
+    }
+    return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+  }
+}
+
 export async function DELETE(request: Request) {
   try {
     const { searchParams } = new URL(request.url);

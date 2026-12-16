@@ -10,6 +10,9 @@ export default function LocationsTab() {
   const [newLocNotes, setNewLocNotes] = useState('');
   const [loading, setLoading] = useState(true);
   const [printLoc, setPrintLoc] = useState<any>(null);
+  const [editingLocId, setEditingLocId] = useState<string | null>(null);
+  const [editingLocName, setEditingLocName] = useState<string>('');
+  const [isSavingLocName, setIsSavingLocName] = useState(false);
 
   // Quick Stock Add State
   const [quickAddLocationId, setQuickAddLocationId] = useState('');
@@ -129,6 +132,52 @@ export default function LocationsTab() {
     } catch (e) {
       console.error(e);
       alert("Failed to delete location.");
+    }
+  };
+
+  const handleClearLocationStock = async (id: string, name: string) => {
+    if (!confirm(`Are you sure you want to set all inventory in "${name}" to 0?`)) return;
+    try {
+      const res = await fetch('/api/inventory/clear-stock', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ locationId: id }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        fetchLocations();
+      } else {
+        alert(data.error || "Failed to clear location stock.");
+      }
+    } catch (e) {
+      console.error(e);
+      alert("Failed to clear location stock.");
+    }
+  };
+
+  const handleSaveLocationName = async (id: string) => {
+    const trimmed = editingLocName.trim();
+    if (!trimmed) return alert("Location name cannot be empty.");
+    setIsSavingLocName(true);
+    try {
+      const res = await fetch('/api/inventory/locations', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, name: trimmed }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        setEditingLocId(null);
+        setEditingLocName('');
+        fetchLocations();
+      } else {
+        alert(data.error || "Failed to update location name.");
+      }
+    } catch (e) {
+      console.error(e);
+      alert("Failed to update location name.");
+    } finally {
+      setIsSavingLocName(false);
     }
   };
 
@@ -492,13 +541,60 @@ export default function LocationsTab() {
             const totalQty = loc.inventory.reduce((sum: number, inv: any) => sum + inv.quantity, 0);
             return (
               <div key={loc.id} className="border border-gray-200 p-4 rounded-lg shadow-sm flex flex-col">
-                <div className="flex justify-between items-start">
-                  <div>
+                <div className="flex justify-between items-start gap-2">
+                  <div className="flex-1 min-w-0">
                     <span className="bg-blue-100 text-blue-800 text-xs font-bold px-2 py-1 rounded">{loc.uid}</span>
-                    <h3 className="font-bold text-lg text-gray-800 mt-2">{loc.name}</h3>
+                    {editingLocId === loc.id ? (
+                      <div className="mt-2 flex items-center gap-1.5 flex-wrap">
+                        <input
+                          type="text"
+                          value={editingLocName}
+                          onChange={(e) => setEditingLocName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') handleSaveLocationName(loc.id);
+                            if (e.key === 'Escape') {
+                              setEditingLocId(null);
+                              setEditingLocName('');
+                            }
+                          }}
+                          autoFocus
+                          className="border border-blue-400 rounded px-2 py-1 text-sm font-bold text-gray-900 outline-none focus:ring-2 focus:ring-blue-500 flex-1 min-w-[120px]"
+                        />
+                        <button
+                          onClick={() => handleSaveLocationName(loc.id)}
+                          disabled={isSavingLocName}
+                          className="bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-bold px-2.5 py-1.5 rounded"
+                        >
+                          {isSavingLocName ? '...' : 'Save'}
+                        </button>
+                        <button
+                          onClick={() => {
+                            setEditingLocId(null);
+                            setEditingLocName('');
+                          }}
+                          className="bg-gray-200 hover:bg-gray-300 text-gray-700 text-xs font-bold px-2 py-1.5 rounded"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-2 mt-2">
+                        <h3 className="font-bold text-lg text-gray-800 truncate">{loc.name}</h3>
+                        <button
+                          onClick={() => {
+                            setEditingLocId(loc.id);
+                            setEditingLocName(loc.name);
+                          }}
+                          className="text-xs bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold px-2 py-0.5 rounded border border-gray-300 shrink-0"
+                          title="Edit location name"
+                        >
+                          ✏️ Edit
+                        </button>
+                      </div>
+                    )}
                     {loc.notes && <p className="text-sm text-gray-500 mt-1">{loc.notes}</p>}
                   </div>
-                  <div className="p-1 bg-white border border-gray-200 rounded">
+                  <div className="p-1 bg-white border border-gray-200 rounded shrink-0">
                     <QRCodeCanvas value={`${window.location.origin}/locations/${loc.uid}`} size={64} />
                   </div>
                 </div>
@@ -593,6 +689,13 @@ export default function LocationsTab() {
                     className="flex-1 bg-gray-800 text-white text-sm font-bold py-1.5 rounded hover:bg-gray-900"
                   >
                     🖨️ Print Label
+                  </button>
+                  <button
+                    onClick={() => handleClearLocationStock(loc.id, loc.name)}
+                    className="bg-amber-100 text-amber-800 border border-amber-300 px-3 text-sm font-bold rounded hover:bg-amber-200"
+                    title="Set all stock in this location to 0"
+                  >
+                    Clear
                   </button>
                   <button 
                     onClick={() => handleDeleteLocation(loc.id, loc.name)}
